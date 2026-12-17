@@ -4,7 +4,7 @@
 import { agent, guildServiceTool, type Task } from "@guildai/agents-sdk";
 import { endpoints, LfxOneGithubTools as github } from "@guildai-services/linux-foundation~lfx-one-github";
 import { z } from "zod";
-import { commentClass, literalMarkers, markerText, overSizeLimit } from "./preflight.js";
+import { commentClass, literalMarkers, markerText, MAX_REVIEWS, overSizeLimit, postedMarkers, repeatedIds, STALE_START_MS, statusIds } from "./preflight.js";
 import { commentMetadata, listItems, prMetadata, reviewMetadata } from "./metadata.js";
 
 const inline = z.object({ path: z.string(), body: z.string() }).passthrough();
@@ -42,6 +42,8 @@ const tools = {
   lfx_one_github_issues_add_labels: github.lfx_one_github_issues_add_labels, lfx_one_github_issues_remove_label: github.lfx_one_github_issues_remove_label,
 };
 type OpsTask = Task<typeof tools>;
+type ReviewRow = z.infer<typeof reviewMetadata>;
+type Target = {owner: string; repo: string; pull_number: number};
 async function readComments(task: OpsTask, issue: {owner: string; repo: string; issue_number: number}) {
   const rows: z.infer<typeof commentMetadata>[] = [];
   for (let page = 1;; page++) {
@@ -56,6 +58,118 @@ function sessionStart(body: string | undefined, prefix: string): string | undefi
   if (!line.startsWith(prefix) || !line.endsWith(" -->")) return;
   const start = line.slice(prefix.length, -4);
   if (timestamp.safeParse(start).success) return start;
+}
+
+// The highest review number in a body's session or abandoned markers, read the
+// way Step 1.5 reads them: anywhere outside Markdown code, escaped or not.
+function markerNumber(body: string | undefined): number | undefined {
+  const found = [...markerText(body).matchAll(/<!-- lfx-review-agent:(?:session|abandoned) review=(\d+) started=\S+ -->/g)];
+  if (found.length) return Math.max(...found.map(m => Number(m[1])));
+}
+
+// Checks review_number against the own comments posted before this run's
+// notice. The next number is one more than the highest marker number among
+// them. A start notice updated within gate B's hang limit is a running review,
+// so the claim is concurrent even with the next number. When an earlier
+// numbered comment was created, or a summary updated, at or after `started`,
+// another run claimed or finished after the gates ran, so the claim is stale,
+// even with the next number. Gate C stops most runs whose gates saw such a
+// comment. A run that skipped gate C, such as `ready_for_review`, may have
+// seen it and still be superseded; the pending label brings the sweep back.
+// A comment without `created_at` is dated by `updated_at`, as `live` does.
+// Reusing the highest number while every comment carrying it is a
+// start notice, one of them running, is a concurrent claim too. Any other
+// number is wrong. When a review is running, gate B should have stopped this
+// run. Otherwise the gates saw that history and the reviewer miscounted, so
+// it may claim again with the next number.
+function reviewNumber(earlier: z.infer<typeof commentMetadata>[], n: number, started: string) {
+  const numbered = earlier.flatMap(c => { const k = markerNumber(c.body); return k === undefined ? [] : [{c, k}]; });
+  const next = Math.max(0, ...numbered.map(x => x.k)) + 1;
+  const start = Date.parse(started);
+  const live = (c: z.infer<typeof commentMetadata>) => commentClass(c) === "start" &&
+    !(start - Date.parse(c.updated_at ?? c.created_at ?? "") > STALE_START_MS);
+  const running = numbered.some(x => live(x.c));
+  const late = numbered.some(x => !(Date.parse(x.c.created_at ?? x.c.updated_at ?? "") < start) ||
+    (commentClass(x.c) === "summary" && !(Date.parse(x.c.updated_at ?? x.c.created_at ?? "") < start)));
+  if (n === next) return {verdict: running ? "concurrent" : late ? "stale" : "ok", next};
+  const reused = numbered.filter(x => x.k === n);
+  if (n === next - 1 && reused.every(x => commentClass(x.c) === "start") && reused.some(x => live(x.c)))
+    return {verdict: "concurrent", next};
+  if (late) return {verdict: "stale", next};
+  return {verdict: running ? "concurrent" : "renumber", next};
+}
+
+// Withdraws this run's start notice. The pending label, when given, goes on
+// first, so a sweep comes back if no run ends up owning the review, even when
+// the rewrite below fails. A 5xx rewrite failure is retried once.
+async function withdraw(task: OpsTask, issue: {owner: string; repo: string; issue_number: number}, label: "lfx-review-agent-pending" | undefined,
+    comment_id: number, body: string, warnings: string[]) {
+  let labelled = true;
+  if (label) {
+    try { await task.tools.lfx_one_github_issues_add_labels({ ...issue, labels: [label] }); }
+    catch { labelled = false; warnings.push("Pending label could not be added"); }
+  }
+  const rewrite = { owner: issue.owner, repo: issue.repo, comment_id, body };
+  let failure: string | undefined;
+  try { await task.tools.lfx_one_github_issues_update_comment(rewrite); } catch (error) { failure = String(error); }
+  if (failure && /\b5\d\d\b/.test(failure)) {
+    failure = undefined;
+    try { await task.tools.lfx_one_github_issues_update_comment(rewrite); } catch (error) { failure = String(error); }
+  }
+  if (failure) throw Error(labelled ? failure : "Withdrawing the start notice and pending label both failed");
+}
+
+// Step 1.5's attempt_count over the own comments posted before this run's
+// notice: comments with a session marker, less stale starts with no published
+// review. A stale start (review=N, started=T) has one when an own review
+// carries `review-of review=N`, or has no review-of marker and was submitted
+// from T until the next own session or abandoned marker's `started`.
+function countAttempts(earlier: z.infer<typeof commentMetadata>[], reviews: ReviewRow[], login: string, started: string) {
+  const at = Date.parse(started);
+  const marks = earlier.flatMap(c => [...markerText(c.body).matchAll(/<!-- lfx-review-agent:(?:session|abandoned) review=\d+ started=(\S+) -->/g)]
+    .map(m => Date.parse(m[1])));
+  const published = reviews.flatMap(r => {
+    const text = markerText(r.body);
+    const own = r.user?.login === login && (text.includes("<!-- lfx-review-agent:review -->") ||
+      (text.includes(tooLargeMarker) && text.includes("<!-- lfx-review-agent:review-of ")));
+    return own ? [{text, at: Date.parse(r.submitted_at ?? "")}] : [];
+  });
+  const sessions = earlier.filter(c => ["start", "summary"].includes(commentClass(c)));
+  const abandoned = sessions.filter(c => {
+    if (commentClass(c) !== "start" || !(at - Date.parse(c.updated_at ?? c.created_at ?? "") > STALE_START_MS)) return false;
+    const m = markerText(c.body).match(/<!-- lfx-review-agent:session review=(\d+) started=(\S+) -->/);
+    const t = Date.parse(m?.[2] ?? "");
+    const next = Math.min(Infinity, ...marks.filter(x => x > t));
+    return !published.some(r => r.text.includes(`<!-- lfx-review-agent:review-of review=${m?.[1]} -->`) ||
+      (!r.text.includes("<!-- lfx-review-agent:review-of ") && r.at >= t && r.at < next));
+  });
+  return sessions.length - abandoned.length;
+}
+
+async function attemptCount(task: OpsTask, pr: Target, login: string, earlier: z.infer<typeof commentMetadata>[], started: string) {
+  const rows: ReviewRow[] = [];
+  for (let page = 1;; page++) {
+    const batch = listItems(await task.tools.lfx_one_github_pulls_list_reviews({ ...pr, page, per_page: 100 }), "pulls_list_reviews");
+    rows.push(...batch);
+    if (batch.length < 100) return countAttempts(earlier, rows, login, started);
+  }
+}
+
+// A claim result, with label warnings only when there are any.
+function claimResult(result: Record<string, unknown>, warnings: string[]) {
+  if (warnings.length) result.warnings = warnings;
+  return result;
+}
+
+// The review body and each inline comment body, with the escaped markers that
+// review `n` writes there written literally. Other escaped marker text, such
+// as PR content the reviewer quoted, stays escaped.
+function literalReview(r: z.infer<typeof review>, n: number | undefined): z.infer<typeof review> {
+  const repeated = repeatedIds([r.body, ...(r.comments ?? []).map(c => c.body)]);
+  const statuses = statusIds(r.body, n, repeated);
+  const out = { ...r, body:literalMarkers(r.body, {review:n, repeated, statuses}) ?? r.body };
+  if (r.comments) out.comments = r.comments.map(c => ({ ...c, body:literalMarkers(c.body, {review:n, inline:true, repeated, statuses}) ?? c.body }));
+  return out;
 }
 
 function validateNotice(body: string, marker: string) {
@@ -73,9 +187,6 @@ function reviewOnlyRepo(owner: string, repo: string, list: string | undefined): 
     return (name.includes("/") ? name : "linuxfoundation/" + name) === fullName;
   });
 }
-
-type ReviewRow = z.infer<typeof reviewMetadata>;
-type Target = {owner: string; repo: string; pull_number: number};
 
 async function reviewState(task: OpsTask, pr: Target, login: string, marker: string, started: number, correcting?: number) {
   let original: ReviewRow | undefined, submitted: ReviewRow | undefined, live: ReviewRow | undefined;
@@ -113,7 +224,7 @@ async function operate(input: z.infer<typeof inputSchema>, task: OpsTask) {
   const login = task.env.REVIEWER_LOGIN;
   if (!login) throw Error("REVIEWER_LOGIN is required");
   const { action, repo, pull_number } = input;
-  const payload = input.review && { ...input.review, body:literalMarkers(input.review.body) ?? input.review.body };
+  let payload = input.review && literalReview(input.review, input.review_number);
   const target = { owner: "linuxfoundation", repo };
   const pr = { ...target, pull_number };
   const issue = { ...target, issue_number: pull_number };
@@ -137,9 +248,9 @@ async function operate(input: z.infer<typeof inputSchema>, task: OpsTask) {
     validateNotice(input.notice, marker);
     const posted = await task.tools.lfx_one_github_issues_create_comment({ ...issue, body: input.notice });
     if (posted.user?.login !== login) throw Error(`Unexpected start notice author: got ${posted.user?.login ?? "(missing)"}, expected ${login}`);
-    let matching, same, id;
+    let rows, matching, same, id;
     try {
-      const rows = await readComments(task, issue);
+      rows = await readComments(task, issue);
       matching = rows.filter(c => c.user?.login === login && sessionStart(c.body, prefix) !== undefined);
       same = matching.filter(c => sessionStart(c.body, prefix) === input.started);
       id = posted.id ?? (same.length === 1 ? same[0].id : undefined);
@@ -149,9 +260,38 @@ async function operate(input: z.infer<typeof inputSchema>, task: OpsTask) {
       try { await task.tools.lfx_one_github_issues_add_labels({ ...issue, labels: [label] }); } catch { throw Error("Ownership check and pending label both failed"); }
       throw Error(message);
     }
-    if (matching.some(c => c.id < id)) {
-      await task.tools.lfx_one_github_issues_update_comment({ ...target, comment_id: id, body: `<!-- lfx-review-agent:superseded review=${input.review_number} -->\nA concurrent review is already running.` });
-      return { status: "superseded" };
+    const earlier = rows.filter(c => c.user?.login === login && c.id < id);
+    const number = reviewNumber(earlier, input.review_number, input.started);
+    const superseded = `<!-- lfx-review-agent:superseded review=${input.review_number} -->\n`;
+    // A miscounted history may hide the attempt cap too, so recheck gate A
+    // before renumbering. Like a sweep's gate A stop, this removes the label.
+    // When the review list cannot be read, withdraw as for any non-owner claim.
+    let attempts = 0;
+    if (number.verdict === "renumber") {
+      try { attempts = await attemptCount(task, pr, login, earlier, input.started); }
+      catch (error) {
+        const message = String(error);
+        await withdraw(task, issue, label, id, superseded + "The review history could not be read to check the review limit.", warnings);
+        throw Error(message);
+      }
+    }
+    if (attempts >= MAX_REVIEWS) {
+      await withdraw(task, issue, undefined, id, superseded + `This pull request already had ${MAX_REVIEWS} auto-reviews, the maximum for this automation. Further review should be manual.`, warnings);
+      try { await task.tools.lfx_one_github_issues_remove_label({ ...issue, name: label }); }
+      catch (error) { if (!/\b404\b/.test(String(error))) warnings.push("Pending label removal failed"); }
+      return claimResult({ status: "capped" }, warnings);
+    }
+    if (number.verdict === "renumber") {
+      await withdraw(task, issue, label, id, superseded + `This start notice had the wrong review number; review ${number.next} follows.`, warnings);
+      return claimResult({ status: "renumber", review_number: number.next }, warnings);
+    }
+    if (number.verdict === "stale") {
+      await withdraw(task, issue, label, id, superseded + "Another review started or finished while this run checked the pull request.", warnings);
+      return claimResult({ status: "superseded" }, warnings);
+    }
+    if (number.verdict === "concurrent" || matching.some(c => c.id < id)) {
+      await withdraw(task, issue, label, id, superseded + "A concurrent review is already running.", warnings);
+      return claimResult({ status: "superseded" }, warnings);
     }
     try { await task.tools.lfx_one_github_issues_add_labels({ ...issue, labels: [label] }); } catch { warnings.push("Pending label could not be added"); }
     return { status: "owner", next: "Run Step 4 before checking submission. List the rule-file locations at base_sha, read applicable rules, reconcile review comments, and check changed user-facing behavior for a documentation reminder.", comment_id: id, url: posted.html_url ?? same.find(c => c.id === id)?.html_url, warnings };
@@ -203,7 +343,13 @@ async function operate(input: z.infer<typeof inputSchema>, task: OpsTask) {
     }
     return { needsReview, warnings, comment_url: notice.html_url, review_url: effectiveReview.html_url };
   }
-  const originalBody = literalMarkers(original?.body) ?? original?.body;
+  // A correction converts only the finding markers the posted review already
+  // carries literally. `correct` sends no inline comments, so the repeated-ID
+  // check that kept a quoted marker escaped at submit cannot see them again.
+  const literal = postedMarkers(original?.body);
+  if (action === "correct" && input.review)
+    payload = { ...input.review, body: literalMarkers(input.review.body, {review:input.review_number, posted:literal}) ?? input.review.body };
+  const originalBody = literalMarkers(original?.body, {review:input.review_number, posted:literal}) ?? original?.body;
   const rawSizeBody = payload?.body.startsWith(tooLargeMarker + "\n");
   const revokeForSize = payload?.event === "REQUEST_CHANGES" && (rawSizeBody ||
     (action === "correct" && payload.body === originalBody && markerText(payload.body).split("\n")[0] === sizeReviewMarker));

@@ -1,6 +1,6 @@
 # Review controller
 
-The root remains the Native reviewer. Publish it as 0.1.43 before
+The root remains the Native reviewer. Publish it as 0.1.44 before
 deploying the controller, which calls that Native version.
 Install the controller, reviewer and operations agent in the same workspace
 with `REVIEWER_LOGIN` configured.
@@ -33,7 +33,7 @@ trap 'rm -rf -- "$ops"' EXIT
 (cd "$ops" && npm ci && npm run build)
 guild agent save linux-foundation~lfx-review-operations --path "$ops" \
   --create-if-missing --agent-type GUILD_TYPESCRIPT --no-bump --publish \
-  --version-number 0.1.8 -m "Review operations"
+  --version-number 0.1.9 -m "Review operations"
 )
 ```
 
@@ -92,11 +92,15 @@ and metrics readers miss them; later runs still read them. After the
 reviewer returns, the controller takes the review links in its Step 7
 report (`.../pull/<n>#pullrequestreview-<id>`), lists the PR's reviews
 again, and repairs each own review that the report links and that was not
-in the list read before the reviewer ran. It rewrites escaped
-`lfx-review-agent:` markers outside Markdown code to the literal form and
-updates the review with `pulls_update_review` (integration 1.0.8). Escaped
-text in code, fenced blocks in list items included, is quoted content and
-stays.
+in the list read before the reviewer ran. It rewrites the escaped
+`lfx-review-agent:` markers that the review writes, outside Markdown code,
+to the literal form and updates the review with `pulls_update_review`
+(integration 1.0.8). It reads the review number from the body's
+`review-of` header. Escaped text in code, fenced blocks in list items
+included, is quoted content and stays. So does escaped marker text that
+the review would not write there, and every `finding` and `finding-status`
+marker, which `submit` converts with the inline comments in view;
+"Escaped markers" in `OPERATIONS.md` lists the checks.
 
 - Only reviews this run posted are changed. Earlier reviews, reviews
   another run posted meanwhile, other accounts' reviews and inline

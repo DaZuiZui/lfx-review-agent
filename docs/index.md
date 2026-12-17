@@ -80,8 +80,10 @@ flowchart LR
    the change and writes the findings, verdict and recap. The operations agent
    rechecks GitHub, submits the formal review, and appends the recap to the
    winning start comment.
-6. The controller then repairs any HTML-escaped markers in the review
-   that run posted.
+6. The controller then repairs HTML-escaped workflow markers, other than
+   finding markers, in the review that run posted. It converts only
+   markers the review writes; see "Escaped markers" in
+   `controller/OPERATIONS.md`.
 
 A push normally starts a follow-up review. When the pull request has no
 review from the agent yet and was opened or last marked ready in the last
@@ -114,7 +116,7 @@ search in a row.
 | 2 | Derives the review cycle from its own earlier reviews. |
 | 3 | Decides between an initial review, a follow-up of the new commits, or no review. A push to a pull request with no review that was opened or marked ready recently starts the initial review. |
 | 3.2 | Checks the "Review exclusions" table. |
-| 3.5 | The operations agent posts the start comment and resolves concurrent claims. |
+| 3.5 | The operations agent posts the start comment, checks the review number (renumbering a miscount once, unless the PR already had 10 reviews) and resolves concurrent claims. |
 | 4 | Reads the diff, the commits and the repository's rule files, and reviews them. |
 | 5 | The reviewer chooses the verdict. The operations agent checks current state, submits and verifies the review. |
 | 6 | The operations agent appends the reviewer’s recap to the winning start comment and updates the pending label. |

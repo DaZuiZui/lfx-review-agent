@@ -291,7 +291,7 @@ not retryable.
 
 ## Agent version
 
-This prompt is review agent version **`0.1.43`**. Step 3.5 shows it in the
+This prompt is review agent version **`0.1.44`**. Step 3.5 shows it in the
 start comment so readers can tell which version ran a review. Use this
 value exactly; it is not read from any tool or from the webhook payload.
 
@@ -358,7 +358,7 @@ The label `lfx-review-agent-pending` on a pull request means a review of
 its current head may be owed. The hourly sweep (Step 0.3) finds pull
 requests by it. Label calls are best effort: a failure never stops a run,
 and Step 7 reports it. A remove that returns 404 found no label, which
-counts as success. A run superseded in Step 3.5 never touches the label.
+counts as success. A run superseded in Step 3.5 never removes the label.
 Never rename it: open pull requests carry it.
 
 - **Add** it when a webhook run stops at gate B; when a webhook run stops
@@ -366,7 +366,11 @@ Never rename it: open pull requests carry it.
   own review that carries `<!-- lfx-review-agent:review -->` (use the list
   the approval guard fetched); and in Step 3.5, once this run owns the
   review or when a comment read there fails after the start comment was
-  posted.
+  posted. The operations tool also adds it when `claim` returns
+  `superseded` or `renumber`, so a sweep comes back if no run ends up
+  owning the review.
+- **Remove** it when `claim` returns `capped`; the operations tool does
+  this, as a sweep's gate A stop does.
 - **Remove** it in Step 6 after the recap is written, then call
   `lfx_one_github_pulls_get`, and add it again if `head.sha` differs from
   `head_sha` or the read fails. Removing before the check means a push
@@ -1302,9 +1306,17 @@ new one, and so a concurrent firing can see an in-progress session (Step
    sentence.
 
 4. The tool verifies the posting identity, rereads comments, and settles
-   ownership by the first-line session marker. On `superseded`, stop.
-   On `owner`, keep the returned
-   `comment_id` and URL for Step 6, record label warnings, and proceed.
+   ownership by the first-line session marker. It also checks
+   `review_number` against the own comments posted before the notice. On
+   `renumber`, the number was wrong and the tool has marked the notice
+   superseded: call `claim` once more with the returned `review_number`,
+   `started` unchanged and the notice rewritten for that number, and use
+   that number for the rest of the run. On `capped`, the tool found that
+   the pull request already reached the gate A cap: it has withdrawn the
+   notice and removed the pending label; stop without a cap notice. On
+   `superseded`, or `renumber` from that second claim, stop. On `owner`,
+   keep the returned `comment_id` and URL for Step 6, record label
+   warnings, and proceed.
    A tool error stops the run.
 
 ## Step 4: Run the review
